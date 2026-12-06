@@ -1,0 +1,44 @@
+const https = require("https");
+const http = require("http");
+
+const url = process.argv[2] || process.env.TARGET_URL || "https://svideos.pages.dev/";
+const started = Date.now();
+const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+const MAX_REDIRECTS = 5;
+
+function check(target, hops = 0) {
+  let settled = false;
+  const done = (code, msg) => {
+    if (settled) return;
+    settled = true;
+    console.log(msg);
+    if (code) process.exitCode = code;
+  };
+
+  const lib = target.startsWith("http:") ? http : https;
+  const req = lib.get(target, { headers: { "user-agent": UA, accept: "text/html,*/*" } }, (res) => {
+    console.log("HTTP Status:", res.statusCode, "in", Date.now() - started, "ms");
+
+    if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+      res.resume();
+      if (hops >= MAX_REDIRECTS) return done(1, "RESULT: too many redirects");
+      return check(new URL(res.headers.location, target).href, hops + 1);
+    }
+
+    let bytes = 0;
+    res.on("data", (c) => { bytes += c.length; if (bytes > 65536) res.destroy(); });
+    res.on("close", () => {
+      const ok = res.statusCode >= 200 && res.statusCode < 300 && bytes > 0;
+      done(
+        ok ? 0 : 1,
+        ok ? `RESULT: reachable (${bytes} bytes)` : `RESULT: bad response (${res.statusCode}, ${bytes} bytes)`
+      );
+    });
+  });
+
+  req.setTimeout(15000, () => { req.destroy(); done(1, "RESULT: request timed out"); });
+  req.on("error", (e) => done(1, "Website check failed: " + e.message));
+}
+
+console.log("Checking:", url);
+check(url);
