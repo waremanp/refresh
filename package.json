@@ -1,0 +1,1415 @@
+/**
+ * Impression runner — client-side ad-placement and viewability QA telemetry per cycle.
+ *
+ * v4.15 changes:
+ *  - Rechecks re-scroll the ad into view before sampling, so layout drift no longer
+ *    permanently loses the ad and matched_criteria is no longer gated on page stability.
+ *  - A transient eval error only demotes to unverified when no sample succeeded
+ *    (evidenceThin); otherwise it is reported and the evidence stands.
+ *  - ROTATE_URLS (default false) keeps cycles on TARGET_URL; the URL list is
+ *    inventory, not a schedule. --once no longer depends on sitemap parsing.
+ *  - measureAd returns the matched frame src; rechecks pin to it and report
+ *    unpinnedSamples when they cannot.
+ *  - Identity is applied after geo resolution, so the IP check and geo lookup run
+ *    under one UA override with the final acceptLanguage instead of two.
+ *  - Budget-exhausted failures are counted before the early return.
+ *
+ * JSONL schema summary (one JSON object per line written to LOG_FILE):
+ *  - Common fields: t (ISO timestamp), level (info|warn|error), msg (event name).
+ *  - msg="cycle": cycle, attempt, transportMode (proxy|direct), targetUrl, urlIndex,
+ *      observedExitIp, ipUniqueAtCheck, geo, geoSource, verifiedExitGeo, device,
+ *      ad (WxH|none), adFrameSrc, adState, filled (bool|null), slotStatus, rawSlotStatus,
+ *      nested (bool|null), crossOriginRestricted (bool|null), visibleMs (sampled span ms),
+ *      observedVisibleSpanMs (sampled span ms), lostTransitions, unseenSamples,
+ *      unpinnedSamples, sampledRechecks, evidenceThin, beacons, verdict, budgetExhausted,
+ *      networkIdleFailed, networkIdleError, evalErrors, evidenceScope, plannedDwellMs,
+ *      actualDwellMs.
+ *  - msg="health": proxies[] with key, country, ok, and checkedAt always present (null when
+ *      never checked), while ip, geo, and geoAt are conditional.
+ *  - msg="stats" | msg="done": mode, attempts, startedCycles, measuredCycles,
+ *      configuredUrlCount, checkedUrlsCount, failedUrlsCount, checkedUrls, failedUrls,
+ *      verdict counts, proxyFail, siteFail, other, distinctObservedExitIps,
+ *      observedExitIps (on "stats"), evidenceScope, note.
+ *  - Other lifecycle events: proxies loaded, urls loaded, geo mismatch, proxy fail,
+ *      site fail, fail, fail_budget, browsers_closed, shutdown_cleanup_error, fatal.
+ */
+const fs = require('fs');
+const puppeteer = require('puppeteer-extra');
+const Stealth = require('puppeteer-extra-plugin-stealth');
+puppeteer.use(Stealth());
+
+// ─── config ──────────────────────────────────────────────────────────────────
+const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && v !== '' && v != null ? n : d; };
+const bool = (v, d) => (v == null || v === '') ? d : !/^(0|false|no|off|disabled)$/i.test(String(v).trim());
+const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+
+function parseAndValidateTargetUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? '').trim());
+  } catch {
+    throw new Error(`Invalid TARGET_URL: ${String(raw)}`);
+  }
+  if (!/^https?:$/i.test(parsed.protocol) || !parsed.hostname) {
+    throw new Error(`TARGET_URL must use http or https with a valid host: ${parsed.href}`);
+  }
+  return { target: parsed.href, origin: parsed.origin };
+}
+
+const { target: TARGET, origin: ORIGIN } = parseAndValidateTargetUrl(
+  process.env.TARGET_URL ?? 'https://your-site.com/article'
+);
+const URL_FILE = process.env.URL_FILE ?? '';
+const SITEMAP_URL = process.env.SITEMAP_URL ?? '';
+// FIX: cycles stay on TARGET_URL unless rotation is explicitly requested.
+const ROTATE_URLS = bool(process.env.ROTATE_URLS, false);
+const MAX_URLS = Math.max(1, Math.round(num(process.env.MAX_URLS, 500)));
+const MAX_RESPONSE_BYTES = Math.max(1024, Math.round(num(process.env.MAX_RESPONSE_BYTES, 5 * 1024 * 1024)));
+
+const RELOAD_MIN_MS = Math.max(0, num(process.env.RELOAD_MIN_MS, 10_000));
+const RELOAD_MAX_MS = Math.max(0, num(process.env.RELOAD_MAX_MS, 45_000));
+const LONG_PAUSE_P  = clamp(num(process.env.LONG_PAUSE_P, 0.05), 0, 1);
+const LONG_PAUSE_MS = [60_000, 180_000];
+const CACHE_BUST_P  = clamp(num(process.env.CACHE_BUST_P, 0.10), 0, 1);
+const MAX_ATTEMPTS  = Math.max(1, Math.round(num(process.env.MAX_ATTEMPTS, 4)));
+const RUN_BUDGET_MS = Math.max(0, num(process.env.RUN_BUDGET_MS, 0));
+
+const NAV_TIMEOUT_MS = Math.max(1_000, num(process.env.NAV_TIMEOUT_MS, 45_000));
+const PROBE_TIMEOUT_MS = Math.max(500, num(process.env.PROBE_TIMEOUT_MS, 20_000));
+const AD_WAIT_MS = Math.max(1_000, num(process.env.AD_WAIT_MS, 12_000));
+const AD_RECHECK_MS = Math.max(250, num(process.env.AD_RECHECK_MS, 2_500));
+const RESCROLL_SETTLE_MS = Math.max(0, num(process.env.RESCROLL_SETTLE_MS, 250));
+const STRICT_COUNTRY = bool(process.env.STRICT_COUNTRY, true);
+
+const PROXY_FILE   = process.env.PROXY_FILE ?? './proxies.txt';
+const PROXY_INLINE = process.env.PROXY_LIST ?? '';
+const PROXY_API    = process.env.PROXY_API ?? '';
+const PROXY_REQUIRED = bool(process.env.PROXY_REQUIRED, true);
+const HEALTH_TTL_MS = 10 * 60_000;
+const IP_ECHO = 'https://api.ipify.org?format=json';
+const GEO_LOOKUP = ip => `https://ipwho.is/${ip}`;
+const LOG_FILE = process.env.LOG_FILE ?? './run.jsonl';
+
+const HEADLESS = bool(process.env.HEADLESS, true);
+const AD_RE = /doubleclick|googlesyndication|adservice|amazon-adsystem|pubmatic|rubiconproject|criteo|taboola|outbrain/;
+const BEACON_RE = /\/(pagead|pcs|gampad|impression|beacon|ads?)\b/i;
+
+if (!(RELOAD_MAX_MS >= RELOAD_MIN_MS)) throw new Error('RELOAD_MAX_MS < RELOAD_MIN_MS');
+
+// ─── geo ────────────────────────────────────────────────────────────────────
+const GEO = {
+  US: [['America/New_York','en-US',40.7128,-74.0060],['America/Chicago','en-US',41.8781,-87.6298],
+       ['America/Denver','en-US',39.7392,-104.9903],['America/Los_Angeles','en-US',34.0522,-118.2437],
+       ['America/Phoenix','en-US',33.4484,-112.0740],['America/Detroit','en-US',42.3314,-83.0458]],
+  CA: [['America/Toronto','en-CA',43.6532,-79.3832],['America/Vancouver','en-CA',49.2827,-123.1207]],
+  GB: [['Europe/London','en-GB',51.5072,-0.1276],['Europe/Manchester','en-GB',53.4808,-2.2426]],
+  IE: [['Europe/Dublin','en-IE',53.3498,-6.2603]],
+  DE: [['Europe/Berlin','de-DE',52.5200,13.4050],['Europe/Munich','de-DE',48.1351,11.5820]],
+  FR: [['Europe/Paris','fr-FR',48.8566,2.3522]],
+  NL: [['Europe/Amsterdam','nl-NL',52.3676,4.9041]],
+  ES: [['Europe/Madrid','es-ES',40.4168,-3.7038]],
+  IT: [['Europe/Rome','it-IT',41.9028,12.4964]],
+  PL: [['Europe/Warsaw','pl-PL',52.2297,21.0122]],
+  SE: [['Europe/Stockholm','sv-SE',59.3293,18.0686]],
+  AU: [['Australia/Sydney','en-AU',-33.8688,151.2093],['Australia/Perth','en-AU',-31.9523,115.8613]],
+  IN: [['Asia/Kolkata','en-IN',19.0760,72.8777]],
+  BR: [['America/Sao_Paulo','pt-BR',-23.5505,-46.6333]],
+  JP: [['Asia/Tokyo','ja-JP',35.6762,139.6503]],
+};
+const DEFAULT_GEO = ['America/New_York','en-US',40.7128,-74.0060];
+const LOCALE_BY_CC = Object.fromEntries(Object.entries(GEO).map(([cc, a]) => [cc, a[0][1]]));
+
+const hash = s => {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
+  return h >>> 0;
+};
+const sleep = ms => new Promise(r => setTimeout(r, Math.max(0, ms)));
+const validLat = n => Number.isFinite(n) && Math.abs(n) <= 90;
+const validLon = n => Number.isFinite(n) && Math.abs(n) <= 180;
+
+// ─── hardware ───────────────────────────────────────────────────────────────
+const HW = {
+  Android: { vendor: 'Qualcomm', renderer: 'Adreno (TM) 740', cores: [8], mem: [6, 8] },
+  iPhone:  { vendor: 'Apple',    renderer: 'Apple GPU',        cores: [6], mem: [6] },
+  iPad:    { vendor: 'Apple',    renderer: 'Apple GPU',        cores: [8], mem: [8] },
+  Windows: { vendor: 'Google Inc.', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660, D3D11)', cores: [8, 12, 16], mem: [8, 16] },
+  macOS:   { vendor: 'Apple',    renderer: 'Apple M2',         cores: [8, 10], mem: [8, 16] },
+  Linux:   { vendor: 'Intel Inc.', renderer: 'Mesa Intel(R) UHD Graphics 630', cores: [4, 8], mem: [8] },
+};
+
+const DEVICES = [
+  { key: 'pixel8',  platform: 'Android', nav: 'Linux armv8l', uaPlatform: 'Android', pv: '14.0.0', arch: 'arm', w: 412, h: 915,  sw: 412, sh: 999,  dpr: 2.625,  mobile: true,  touch: true, model: 'Pixel 8',    os: 'Android 14' },
+  { key: 's23',     platform: 'Android', nav: 'Linux armv8l', uaPlatform: 'Android', pv: '13.0.0', arch: 'arm', w: 360, h: 780,  sw: 360, sh: 864,  dpr: 3,      mobile: true,  touch: true, model: 'SM-S911B',  os: 'Android 13' },
+  { key: 'a53',     platform: 'Android', nav: 'Linux armv8l', uaPlatform: 'Android', pv: '12.0.0', arch: 'arm', w: 384, h: 854,  sw: 384, sh: 938,  dpr: 2.8125, mobile: true,  touch: true, model: 'SM-A536B',  os: 'Android 12' },
+  { key: 'moto',    platform: 'Android', nav: 'Linux armv8l', uaPlatform: 'Android', pv: '14.0.0', arch: 'arm', w: 393, h: 873,  sw: 393, sh: 957,  dpr: 2.75,   mobile: true,  touch: true, model: 'moto g84 5G', os: 'Android 14' },
+  { key: 'iphone15',platform: 'iPhone',  nav: 'iPhone',       uaPlatform: 'iOS',     pv: '17.4.0', arch: 'arm', w: 393, h: 852,  sw: 393, sh: 852,  dpr: 3,      mobile: true,  touch: true, model: 'iPhone',   os: '17_4', webkit: true },
+  { key: 'ipadair', platform: 'iPad',    nav: 'iPad',         uaPlatform: 'iOS',     pv: '17.4.0', arch: 'arm', w: 820, h: 1180, sw: 820, sh: 1180, dpr: 2,      mobile: true,  touch: true, model: 'iPad',     os: '17_4', webkit: true },
+  { key: 'win1080', platform: 'Windows', nav: 'Win32',        uaPlatform: 'Windows', pv: '10.0.0', arch: 'x86', w: 1920, h: 969,  sw: 1920, sh: 1080, dpr: 1,     mobile: false, touch: false },
+  { key: 'win768',  platform: 'Windows', nav: 'Win32',        uaPlatform: 'Windows', pv: '10.0.0', arch: 'x86', w: 1366, h: 657,  sw: 1366, sh: 768,  dpr: 1,     mobile: false, touch: false },
+  { key: 'win1440', platform: 'Windows', nav: 'Win32',        uaPlatform: 'Windows', pv: '10.0.0', arch: 'x86', w: 2560, h: 1300, sw: 2560, sh: 1440, dpr: 1,    mobile: false, touch: false },
+  { key: 'mac14',   platform: 'macOS',   nav: 'MacIntel',     uaPlatform: 'macOS',   pv: '14.5.0', arch: 'arm', w: 1512, h: 900,  sw: 1512, sh: 982,  dpr: 2,     mobile: false, touch: false },
+  { key: 'linux',   platform: 'Linux',   nav: 'Linux x86_64', uaPlatform: 'Linux',   pv: '6.5.0',  arch: 'x86', w: 1366, h: 657,  sw: 1366, sh: 768,  dpr: 1,     mobile: false, touch: false },
+];
+
+const uaFor = (d, major) => d.platform === 'Windows'
+  ? `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+  : d.platform === 'macOS'
+  ? `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+  : d.platform === 'Linux'
+  ? `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+  : d.platform === 'Android'
+  ? `Mozilla/5.0 (Linux; ${d.os}; ${d.model}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`
+  : d.platform === 'iPad'
+  ? `Mozilla/5.0 (iPad; CPU OS ${d.os} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/${major}.0.0.0 Mobile/15E148 Safari/604.1`
+  : `Mozilla/5.0 (iPhone; CPU iPhone OS ${d.os} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/${major}.0.0.0 Mobile/15E148 Safari/604.1`;
+
+const brandsFor = major => [
+  { brand: 'Not=A?Brand', version: '99' },
+  { brand: 'Google Chrome', version: String(major) },
+  { brand: 'Chromium', version: String(major) },
+];
+
+// ─── state ───────────────────────────────────────────────────────────────────
+let proxies = [];
+let targetUrls = [TARGET];
+let nextUrlCursor = 0;
+const health = new Map();
+const usedIps = new Set();
+const browsers = new Set();
+const pool = [];
+let lastDevice = null, stopping = false, shutdownRequested = false, shutdownPromise = null, startedAt = Date.now();
+let logWriteWarned = false;
+
+const checkedUrlMap = new Map();
+const failedUrlMap = new Map();
+
+const stats = {
+  attempts: 0,
+  startedCycles: 0,
+  measuredCycles: 0,
+  matched_criteria: 0,
+  probable: 0,
+  unverified: 0,
+  noAd: 0,
+  budget_exhausted: 0,
+  proxyFail: 0,
+  siteFail: 0,
+  other: 0,
+  observedExitIps: new Set(),
+};
+
+const outOfTime = () => RUN_BUDGET_MS > 0 && Date.now() - startedAt >= RUN_BUDGET_MS;
+const remaining = () => RUN_BUDGET_MS > 0 ? Math.max(0, RUN_BUDGET_MS - (Date.now() - startedAt)) : Infinity;
+const capTimeout = ms => {
+  if (RUN_BUDGET_MS <= 0) return ms;
+  const rem = remaining();
+  return rem <= 0 ? 0 : Math.min(ms, rem);
+};
+
+class ProxyError extends Error {}
+class SiteError extends Error {}
+
+const PROXY_NAV_ERR = /ERR_PROXY|ERR_TUNNEL|ERR_TIMED_OUT|ERR_CONNECTION|ERR_NAME|ERR_SOCKS/;
+
+function classifyEvalError(source, err) {
+  const message = err?.message || String(err || `${source} error`);
+  let kind = 'evaluation';
+  if (/Execution context was destroyed|Cannot find context|Frame was detached|Target closed|Session closed/i.test(message)) {
+    kind = 'execution_context';
+  } else if (/navigat|ERR_|net::/i.test(message)) {
+    kind = 'navigation';
+  } else if (/timeout|timed out/i.test(message)) {
+    kind = 'timeout';
+  }
+  return { source, kind, message };
+}
+
+function slotStatusLabel(rawStatus) {
+  if (rawStatus == null || rawStatus === '') return 'inconclusive_missing_or_restricted';
+  const normalized = String(rawStatus).trim().toLowerCase();
+  if (normalized === 'filled') return 'filled';
+  if (normalized === 'unfilled') return 'unfilled';
+  return 'unrecognized_status';
+}
+
+function adStateLabel({ ad, expiredDuringDwell, adBudgetExhausted, hasEvalError }) {
+  if (expiredDuringDwell || adBudgetExhausted) {
+    return ad ? 'observed_budget_expired' : 'unobserved_budget_exhausted';
+  }
+  if (ad) return 'observed';
+  if (hasEvalError) return 'unobserved_eval_error';
+  return 'unobserved_no_match';
+}
+
+// ─── logging ────────────────────────────────────────────────────────────────
+function log(level, msg, extra = {}) {
+  const line = JSON.stringify({ t: new Date().toISOString(), level, msg, ...extra });
+  console.log(line);
+  try {
+    fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch (e) {
+    if (!logWriteWarned) {
+      logWriteWarned = true;
+      console.error(JSON.stringify({ t: new Date().toISOString(), level: 'warn', msg: 'log_file_write_failed', file: LOG_FILE, err: e.message }));
+    }
+  }
+}
+
+function pruneState() {
+  const now = Date.now();
+  const staleBefore = now - HEALTH_TTL_MS * 2;
+  const activeIps = new Set();
+  for (const [k, v] of health.entries()) {
+    if ((v?.checkedAt ?? 0) < staleBefore) {
+      health.delete(k);
+    } else if (v?.ip) {
+      activeIps.add(v.ip);
+    }
+  }
+  for (const ip of usedIps) {
+    if (!activeIps.has(ip)) usedIps.delete(ip);
+  }
+}
+
+// ─── bounded fetch & url queue ──────────────────────────────────────────────
+async function fetchBoundedText(url, timeoutMs = 15_000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const lenHeader = Number(res.headers.get('content-length'));
+  if (Number.isFinite(lenHeader) && lenHeader > MAX_RESPONSE_BYTES) {
+    throw new Error(`Response size ${lenHeader} exceeds limit ${MAX_RESPONSE_BYTES}`);
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) {
+      throw new Error(`Response body exceeds limit ${MAX_RESPONSE_BYTES}`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.byteLength;
+    if (totalBytes > MAX_RESPONSE_BYTES) {
+      try { await reader.cancel(); } catch {}
+      throw new Error(`Response stream exceeded limit ${MAX_RESPONSE_BYTES} bytes`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function normalizeSameOriginUrl(raw, baseUrl = ORIGIN) {
+  if (!raw) return null;
+  try {
+    const u = new URL(String(raw).trim(), baseUrl);
+    if (!/^https?:$/i.test(u.protocol) || u.origin !== ORIGIN) return null;
+    u.hash = '';
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+function resolveSitemapRef(loc, parentSitemapUrl) {
+  try {
+    const resolved = new URL(String(loc).trim(), parentSitemapUrl);
+    return /^https?:$/i.test(resolved.protocol) ? resolved.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractSitemapLocs(xmlText) {
+  const locs = [];
+  const re = /<loc\b[^>]*>([\s\S]*?)<\/loc>/gi;
+  let m;
+  while ((m = re.exec(xmlText)) !== null) {
+    const decoded = m[1]
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .trim();
+    if (decoded) locs.push(decoded);
+  }
+  return locs;
+}
+
+async function fetchSitemapUrls(sitemapUrl, depth = 0, seenSitemaps = new Set(), acc = { rejected: 0 }) {
+  if (!sitemapUrl || depth > 2 || seenSitemaps.has(sitemapUrl)) return [];
+  seenSitemaps.add(sitemapUrl);
+  const xml = await fetchBoundedText(sitemapUrl, 15_000);
+  const locs = extractSitemapLocs(xml);
+  const collected = [];
+  for (const loc of locs) {
+    const resolvedLoc = resolveSitemapRef(loc, sitemapUrl);
+    if (!resolvedLoc) {
+      acc.rejected++;
+      continue;
+    }
+    if (/sitemap.*\.xml(?:\?|$)/i.test(resolvedLoc)) {
+      try {
+        collected.push(...await fetchSitemapUrls(resolvedLoc, depth + 1, seenSitemaps, acc));
+      } catch (e) {
+        log('warn', 'nested sitemap failed', { sitemapUrl: resolvedLoc, err: e.message });
+      }
+    } else {
+      const norm = normalizeSameOriginUrl(resolvedLoc, sitemapUrl);
+      if (norm) collected.push(norm);
+      else acc.rejected++;
+    }
+  }
+  return collected;
+}
+
+async function loadUrls() {
+  // With rotation off the list is inventory only; TARGET_URL stays the schedule.
+  if (!ROTATE_URLS) {
+    targetUrls = [normalizeSameOriginUrl(TARGET, ORIGIN) ?? TARGET];
+    log('info', 'urls loaded', { count: 1, source: 'target', rotation: false, maxUrls: MAX_URLS });
+    return;
+  }
+
+  const rawCandidates = [];
+  let source = 'target';
+  let rejectedCount = 0;
+
+  if (URL_FILE) {
+    try {
+      const stat = fs.statSync(URL_FILE);
+      if (stat.size > MAX_RESPONSE_BYTES) {
+        throw new Error(`URL_FILE size ${stat.size} exceeds limit ${MAX_RESPONSE_BYTES}`);
+      }
+      const lines = fs.readFileSync(URL_FILE, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const s = line.trim();
+        if (!s || s.startsWith('#')) continue;
+        const norm = normalizeSameOriginUrl(s, ORIGIN);
+        if (norm) rawCandidates.push(norm);
+        else rejectedCount++;
+      }
+      if (rawCandidates.length) source = 'file';
+    } catch (e) {
+      log('warn', 'url file failed', { file: URL_FILE, err: e.message });
+    }
+  }
+
+  if (SITEMAP_URL) {
+    try {
+      const sitemapAcc = { rejected: 0 };
+      const smUrls = await fetchSitemapUrls(SITEMAP_URL, 0, new Set(), sitemapAcc);
+      rejectedCount += sitemapAcc.rejected;
+      if (smUrls.length) {
+        rawCandidates.push(...smUrls);
+        source = rawCandidates.length === smUrls.length ? 'sitemap' : 'file+sitemap';
+      }
+    } catch (e) {
+      log('warn', 'sitemap failed', { sitemapUrl: SITEMAP_URL, err: e.message });
+    }
+  }
+
+  const unique = [];
+  const seen = new Set();
+  let duplicateCount = 0;
+  let cappedCount = 0;
+
+  for (const u of rawCandidates) {
+    if (seen.has(u)) {
+      duplicateCount++;
+      continue;
+    }
+    seen.add(u);
+    if (unique.length < MAX_URLS) {
+      unique.push(u);
+    } else {
+      cappedCount++;
+    }
+  }
+
+  if (!unique.length) {
+    const fallback = normalizeSameOriginUrl(TARGET, ORIGIN) ?? TARGET;
+    targetUrls = [fallback];
+    log('info', 'urls loaded', {
+      count: targetUrls.length,
+      source: 'target',
+      rotation: true,
+      rejectedCount,
+      duplicateCount,
+      cappedCount,
+      maxUrls: MAX_URLS,
+    });
+    return;
+  }
+
+  targetUrls = unique;
+  log('info', 'urls loaded', {
+    count: targetUrls.length,
+    source,
+    rotation: true,
+    rejectedCount,
+    duplicateCount,
+    cappedCount,
+    maxUrls: MAX_URLS,
+  });
+}
+
+function pickCycleUrl() {
+  // FIX: rotation is opt-in; default keeps every cycle on TARGET_URL.
+  if (!ROTATE_URLS) return { baseUrl: targetUrls[0] ?? TARGET, urlIndex: 0 };
+  const idx = nextUrlCursor % targetUrls.length;
+  nextUrlCursor = (nextUrlCursor + 1) % targetUrls.length;
+  return { baseUrl: targetUrls[idx], urlIndex: idx };
+}
+
+function recordUrlOutcome(url, outcome, detail = '') {
+  const key = normalizeSameOriginUrl(url, ORIGIN) ?? String(url);
+  if (outcome === 'checked') {
+    const prev = checkedUrlMap.get(key) ?? { url: key, checks: 0, verdicts: {} };
+    prev.checks++;
+    if (detail) prev.verdicts[detail] = (prev.verdicts[detail] ?? 0) + 1;
+    checkedUrlMap.set(key, prev);
+  } else {
+    const prev = failedUrlMap.get(key) ?? { url: key, failures: 0, lastError: '' };
+    prev.failures++;
+    if (detail) prev.lastError = detail;
+    failedUrlMap.set(key, prev);
+  }
+}
+
+// ─── proxy parsing ──────────────────────────────────────────────────────────
+function parseProxy(line) {
+  let s = line.trim();
+  if (!s || s.startsWith('#')) return null;
+  let country = null;
+  const bar = s.indexOf('|');
+  if (bar !== -1) { country = s.slice(bar + 1).trim().toUpperCase(); s = s.slice(0, bar).trim(); }
+  if (country && !GEO[country]) country = null;
+  let scheme = 'http';
+  const sm = s.match(/^(https?|socks5):\/\//i);
+  if (sm) { scheme = sm[1].toLowerCase(); s = s.slice(sm[0].length); }
+
+  let auth = null;
+  const at = s.lastIndexOf('@');
+  if (at !== -1) {
+    const cred = s.slice(0, at);
+    const c = cred.indexOf(':');
+    if (c === -1) return null;
+    auth = { username: cred.slice(0, c), password: cred.slice(c + 1) };
+    s = s.slice(at + 1);
+  }
+
+  let host, port;
+  if (s.startsWith('[')) {
+    const e = s.indexOf(']');
+    if (e === -1) return null;
+    host = s.slice(1, e);
+    port = s.slice(e + 1).replace(/^:/, '');
+  } else {
+    const c = s.lastIndexOf(':');
+    if (c === -1) return null;
+    host = s.slice(0, c); port = s.slice(c + 1);
+  }
+  const portNum = Number(port);
+  if (!host || !/^\d+$/.test(port) || !(portNum >= 1 && portNum <= 65535)) return null;
+
+  const cred = auth ? `${auth.username}:${auth.password}` : '';
+  const key = `${scheme}://${host}:${port}|${cred}|${country ?? ''}`;
+  return { scheme, host, port, auth, country, key, label: `${host}:${port}${auth ? `#${auth.username}` : ''}` };
+}
+
+async function loadProxies() {
+  const lines = [];
+  if (PROXY_INLINE) lines.push(...PROXY_INLINE.split(/\n/));
+  if (fs.existsSync(PROXY_FILE)) lines.push(...fs.readFileSync(PROXY_FILE, 'utf8').split('\n'));
+  if (PROXY_API) {
+    try {
+      const txt = await fetchBoundedText(PROXY_API, 15_000);
+      lines.push(...txt.split('\n'));
+    } catch (e) { log('warn', 'proxy api failed', { err: e.message }); }
+  }
+  proxies = [...new Map(lines.map(parseProxy).filter(Boolean).map(p => [p.key, p])).values()];
+
+  const socksAuth = proxies.filter(p => p.scheme === 'socks5' && p.auth);
+  if (socksAuth.length) log('warn', 'socks5 credentials cannot be sent by Chrome — IP allowlisting required', { count: socksAuth.length });
+
+  if (!proxies.length && PROXY_REQUIRED) { log('error', 'no proxies'); return false; }
+  log('info', 'proxies loaded', { count: proxies.length });
+  return true;
+}
+
+function nextProxy() {
+  if (!proxies.length) return null;
+  pruneState();
+  const now = Date.now();
+  if (!pool.length) {
+    const a = proxies.map((_, i) => i);
+    for (let i = a.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [a[i], a[j]] = [a[j], a[i]]; }
+    pool.push(...a);
+  }
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const p = proxies[pool[i]], h = health.get(p.key);
+    if (h?.ip && usedIps.has(h.ip) && usedIps.size < proxies.length) continue;
+    if (!h || h.ok || now - h.checkedAt > HEALTH_TTL_MS) { pool.splice(i, 1); return p; }
+  }
+  pool.length = 0;
+  return [...proxies].sort((a, b) => (health.get(a.key)?.checkedAt ?? 0) - (health.get(b.key)?.checkedAt ?? 0))[0];
+}
+
+function nextDevice() {
+  const candidates = DEVICES.length > 1 ? DEVICES.filter(d => d !== lastDevice) : DEVICES;
+  const d = candidates[(Math.random() * candidates.length) | 0];
+  lastDevice = d; return d;
+}
+
+// ─── launch & cleanup ───────────────────────────────────────────────────────
+async function closeBrowserInstance(b) {
+  if (!b || !browsers.has(b)) return;
+  browsers.delete(b);
+  try { await b.close(); } catch {}
+}
+
+async function launch(proxy) {
+  const args = ['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage',
+    '--mute-audio', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--enforce-webrtc-ip-permission-check'];
+  if (proxy) args.push(`--proxy-server=${proxy.scheme}://${proxy.host}:${proxy.port}`);
+
+  const attempts = [];
+  if (process.env.PUPPETEER_EXECUTABLE_PATH) attempts.push({ executablePath: process.env.PUPPETEER_EXECUTABLE_PATH });
+  attempts.push({ channel: 'chrome' }, { channel: 'chromium' });
+
+  const errors = [];
+  for (const opt of attempts) {
+    const name = opt.executablePath ? 'executablePath' : opt.channel;
+    let b;
+    try { b = await puppeteer.launch({ ...opt, headless: HEADLESS, args }); }
+    catch (e) { errors.push(`${name}: ${e.message}`); continue; }
+    browsers.add(b);
+    try {
+      const page = await b.newPage();
+      if (proxy?.auth && proxy.scheme !== 'socks5') await page.authenticate(proxy.auth);
+      return { b, page };
+    } catch (e) {
+      errors.push(`${name}: post-launch ${e.message}`);
+      await closeBrowserInstance(b);
+    }
+  }
+  throw new Error(`launch failed — ${errors.join(' | ')}`);
+}
+
+// ─── fingerprint ────────────────────────────────────────────────────────────
+function fingerprint(seed, hw) {
+  let x = seed >>> 0;
+  const rnd = () => (x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff);
+  const pick = n => rnd() % n;
+
+  const cores = hw.cores[pick(hw.cores.length)];
+  const mem = hw.mem[pick(hw.mem.length)];
+
+  Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => cores });
+  if (!hw.webkit) Object.defineProperty(navigator, 'deviceMemory', { get: () => mem });
+
+  Object.defineProperty(navigator, 'plugins', { get: () => {
+    const a = [
+      { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+      { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+      { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+      { name: 'Microsoft Edge PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+      { name: 'WebKit built-in PDF', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+    ];
+    a.item = i => a[i] ?? null; a.namedItem = n => a.find(p => p.name === n) ?? null;
+    return a;
+  } });
+  Object.defineProperty(navigator, 'mimeTypes', { get: () => {
+    const a = [
+      { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+      { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+    ];
+    a.item = i => a[i] ?? null; a.namedItem = n => a.find(m => m.type === n) ?? null;
+    return a;
+  } });
+
+  if (!hw.webkit && navigator.connection) {
+    Object.defineProperty(navigator.connection, 'effectiveType', { get: () => ['4g', '4g', '3g'][pick(3)] });
+  }
+
+  const patchGL = proto => {
+    if (!proto) return;
+    const gp = proto.getParameter;
+    proto.getParameter = function (p) {
+      if (p === 37445) return hw.vendor;
+      if (p === 37446) return hw.renderer;
+      return gp.call(this, p);
+    };
+  };
+  patchGL(window.WebGLRenderingContext?.prototype);
+  patchGL(window.WebGL2RenderingContext?.prototype);
+
+  const done = new WeakSet();
+  const tdu = HTMLCanvasElement.prototype.toDataURL;
+  HTMLCanvasElement.prototype.toDataURL = function (...a) {
+    if (!done.has(this)) {
+      done.add(this);
+      const g = this.getContext('2d');
+      if (g) { try { const d = g.getImageData(0, 0, 1, 1); d.data[0] = (d.data[0] + 1) & 255; g.putImageData(d, 0, 0); } catch {} }
+    }
+    return tdu.apply(this, a);
+  };
+}
+
+// ─── identity ───────────────────────────────────────────────────────────────
+async function applyDevice(page, cdp, dev, major, acceptLanguage) {
+  const hw = { ...HW[dev.platform], webkit: !!dev.webkit };
+  await cdp.send('Emulation.setUserAgentOverride', {
+    userAgent: uaFor(dev, major),
+    acceptLanguage,
+    platform: dev.nav,
+    userAgentMetadata: {
+      platform: dev.uaPlatform,
+      platformVersion: dev.pv,
+      architecture: dev.arch,
+      bitness: '64',
+      model: dev.webkit ? '' : (dev.mobile ? dev.model : ''),
+      mobile: dev.mobile,
+      wow64: false,
+      brands: brandsFor(major),
+      fullVersionList: brandsFor(major).map(b => ({ brand: b.brand, version: `${major}.0.0.0` })),
+    },
+  });
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: dev.w, height: dev.h, deviceScaleFactor: dev.dpr, mobile: dev.mobile,
+    screenWidth: dev.sw, screenHeight: dev.sh,
+    screenOrientation: { type: dev.mobile ? 'portraitPrimary' : 'landscapePrimary', angle: dev.mobile ? 0 : 90 },
+  });
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: dev.touch, maxTouchPoints: dev.touch ? 5 : 0 });
+  return hw;
+}
+
+async function applyGeo(page, cdp, geo) {
+  const lat = validLat(geo.lat) ? geo.lat : DEFAULT_GEO[2];
+  const lon = validLon(geo.lon) ? geo.lon : DEFAULT_GEO[3];
+  try { await cdp.send('Emulation.setTimezoneOverride', { timezoneId: geo.tz }); }
+  catch { await cdp.send('Emulation.setTimezoneOverride', { timezoneId: DEFAULT_GEO[0] }); }
+  await cdp.send('Emulation.setLocaleOverride', { locale: geo.locale || DEFAULT_GEO[1] });
+  await page.browserContext().overridePermissions(ORIGIN, ['geolocation']);
+  await cdp.send('Emulation.setGeolocationOverride', { latitude: lat, longitude: lon, accuracy: 30 });
+}
+
+// ─── proxy verification ─────────────────────────────────────────────────────
+async function verifyProxy(page, proxy) {
+  const key = proxy?.key ?? 'direct';
+  const budget = capTimeout(20_000);
+  if (budget <= 0) throw new ProxyError('run budget exhausted before ip check');
+  let ip;
+  try {
+    await page.goto(IP_ECHO, { waitUntil: 'domcontentloaded', timeout: budget });
+    ip = JSON.parse(await page.evaluate(() => document.body.innerText)).ip.trim();
+    if (!ip) throw new Error('empty ip');
+  } catch (e) {
+    health.set(key, { ok: false, checkedAt: Date.now() });
+    if (!proxy) throw new SiteError(`direct ip check failed: ${e.message}`);
+    throw new ProxyError(`proxy ${proxy.label} unusable: ${e.message}`);
+  }
+  const ipUniqueAtCheck = !usedIps.has(ip);
+  health.set(key, { ok: true, checkedAt: Date.now(), ip });
+  usedIps.add(ip);
+  stats.observedExitIps.add(ip);
+  return { ip, ipUniqueAtCheck };
+}
+
+// ─── geo resolution ─────────────────────────────────────────────────────────
+async function resolveGeo(page, proxy, ip) {
+  const key = proxy?.key ?? 'direct';
+  const cached = health.get(key);
+  if (cached?.geo && Date.now() - cached.geoAt < HEALTH_TTL_MS) return cached.geo;
+
+  const commit = geo => {
+    const h = health.get(key) ?? {};
+    health.set(key, { ...h, geo, geoAt: Date.now() });
+    return geo;
+  };
+
+  const budget = capTimeout(12_000);
+  if (ip && budget > 0) {
+    try {
+      await page.goto(GEO_LOOKUP(ip), { waitUntil: 'domcontentloaded', timeout: budget });
+      const j = JSON.parse(await page.evaluate(() => document.body.innerText));
+      const cc = j?.country_code ? String(j.country_code).toUpperCase() : null;
+      const tz = typeof j?.timezone?.id === 'string' && j.timezone.id ? j.timezone.id : null;
+      if (cc && tz) {
+        const lat = Number(j.latitude), lon = Number(j.longitude);
+        const okCoord = validLat(lat) && validLon(lon);
+        const centroid = GEO[cc]?.[0];
+        return commit({
+          tz,
+          locale: LOCALE_BY_CC[cc] ?? 'en-US',
+          lat: okCoord ? lat : (centroid?.[2] ?? DEFAULT_GEO[2]),
+          lon: okCoord ? lon : (centroid?.[3] ?? DEFAULT_GEO[3]),
+          cc,
+          src: okCoord ? 'live' : 'live-tz',
+          verifiedExitGeo: true,
+        });
+      }
+    } catch (e) {
+      log('warn', 'geo lookup failed', { ip, err: e.message });
+    }
+  }
+  if (proxy?.country && GEO[proxy.country]) {
+    const g = GEO[proxy.country][hash(proxy.key) % GEO[proxy.country].length];
+    return commit({ tz: g[0], locale: g[1], lat: g[2], lon: g[3], cc: proxy.country, src: 'file', verifiedExitGeo: false });
+  }
+  return commit({ tz: DEFAULT_GEO[0], locale: DEFAULT_GEO[1], lat: DEFAULT_GEO[2], lon: DEFAULT_GEO[3], cc: 'US', src: 'default', verifiedExitGeo: false });
+}
+
+async function probeOrigin(page, proxy) {
+  const budget = capTimeout(PROBE_TIMEOUT_MS);
+  if (budget <= 0) return;
+  try { await page.goto(ORIGIN, { waitUntil: 'domcontentloaded', timeout: budget }); }
+  catch (e) {
+    const m = e.message || '';
+    if (proxy && PROXY_NAV_ERR.test(m)) throw new ProxyError(`proxy ${proxy.label} cannot reach origin: ${m}`);
+    throw new SiteError(`origin probe failed (${proxy ? proxy.label : 'direct'}): ${m}`);
+  }
+}
+
+// ─── ad measurement (CSP-safe, no new Function) ─────────────────────────────
+function candidateFilter(srcStr) {
+  const src = new RegExp(srcStr);
+  return [...document.querySelectorAll('iframe')].filter(el => {
+    const key = `${el.src} ${el.name || ''} ${el.id || ''}`;
+    if (!src.test(key) && !el.dataset.googleQueryId) return false;
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return r.width > 100 && r.height >= 50 && cs.visibility !== 'hidden'
+      && cs.display !== 'none' && cs.opacity !== '0';
+  });
+}
+
+// FIX: re-scroll before sampling so layout drift does not permanently lose the ad.
+async function ensureAdInView(page, pinnedSrc) {
+  try {
+    return await page.evaluate((srcStr, pin) => {
+      const src = new RegExp(srcStr);
+      const all = [...document.querySelectorAll('iframe')].filter(el => {
+        const key = `${el.src} ${el.name || ''} ${el.id || ''}`;
+        if (!src.test(key) && !el.dataset.googleQueryId) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 100 && r.height >= 50;
+      });
+      const el = (pin && all.find(e => e.src === pin)) || all[0] || null;
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (r.top >= 0 && r.bottom <= innerHeight) return false;
+      window.scrollTo({ top: Math.max(0, r.top + scrollY - (innerHeight - r.height) / 2), behavior: 'auto' });
+      return true;
+    }, AD_RE.source, pinnedSrc ?? '');
+  } catch {
+    return false;
+  }
+}
+
+// FIX: pinned to the measured frame; reports when it had to fall back.
+async function checkAdVisible(page, pinnedSrc) {
+  try {
+    return await page.evaluate((srcStr, pin) => {
+      const src = new RegExp(srcStr);
+      const all = [...document.querySelectorAll('iframe')].filter(el => {
+        const key = `${el.src} ${el.name || ''} ${el.id || ''}`;
+        if (!src.test(key) && !el.dataset.googleQueryId) return false;
+        const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+        return r.width > 100 && r.height >= 50 && cs.visibility !== 'hidden'
+          && cs.display !== 'none' && cs.opacity !== '0';
+      });
+      let el = null, pinned = false;
+      if (pin) { el = all.find(e => e.src === pin) ?? null; pinned = Boolean(el); }
+      if (!el) el = all[0] ?? null;
+      if (!el) return { ok: true, visible: false, pinned: false, error: null };
+
+      const r = el.getBoundingClientRect();
+      const vw = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+      const vh = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+      const total = r.width * r.height;
+      const ratio = total > 0 ? (vw * vh) / total : 0;
+
+      let visiblePts = 0, testedPts = 0;
+      if (r.width > 0 && r.height > 0) {
+        const padX = Math.min(8, r.width * 0.2);
+        const padY = Math.min(8, r.height * 0.2);
+        const pts = [
+          [r.left + r.width / 2, r.top + r.height / 2],
+          [r.left + padX, r.top + padY],
+          [r.right - padX, r.top + padY],
+          [r.left + padX, r.bottom - padY],
+          [r.right - padX, r.bottom - padY],
+        ];
+        for (const [px, py] of pts) {
+          if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue;
+          testedPts++;
+          const top = document.elementFromPoint(
+            Math.min(innerWidth - 1, Math.max(0, px)),
+            Math.min(innerHeight - 1, Math.max(0, py))
+          );
+          if (!top || top === el || el.contains(top)) visiblePts++;
+        }
+      }
+      const unobstructed = testedPts > 0 && visiblePts / testedPts >= 0.6;
+      return { ok: true, visible: ratio >= 0.5 && unobstructed, pinned, error: null };
+    }, AD_RE.source, pinnedSrc ?? '');
+  } catch (e) {
+    return { ok: false, visible: null, pinned: false, error: classifyEvalError('checkAdVisible', e) };
+  }
+}
+
+async function measureAd(page, timeout = AD_WAIT_MS) {
+  if (outOfTime()) return { ad: null, budgetExhausted: true, evalError: null };
+  if (timeout <= 0) return { ad: null, budgetExhausted: RUN_BUDGET_MS > 0, evalError: null };
+
+  try {
+    const ad = await page.evaluate((srcStr, ms) => new Promise(resolve => {
+      const src = new RegExp(srcStr);
+      let settled = false, started = false;
+      let poll = null, mo = null, guard = null, fallback = null;
+
+      const cleanup = () => {
+        clearTimeout(guard); clearTimeout(fallback); clearInterval(poll);
+        if (mo) { mo.disconnect(); mo = null; }
+      };
+      const finish = v => { if (settled) return; settled = true; cleanup(); resolve(v); };
+      guard = setTimeout(() => finish(null), ms);
+
+      const root = document.body ?? document.documentElement;
+
+      const slotStatusFor = node => {
+        const directStatus = node?.closest?.('[data-ad-status]');
+        if (directStatus) {
+          const s = directStatus.dataset.adStatus;
+          return s ? String(s) : null;
+        }
+        const slotBox = node?.closest?.('[data-ad-slot], [id*="slot"], [class*="slot"]');
+        if (slotBox) {
+          const inner = slotBox.querySelector('[data-ad-status]');
+          if (inner) {
+            const s = inner.dataset.adStatus;
+            return s ? String(s) : null;
+          }
+        }
+        return null;
+      };
+
+      const candidates = () => [...document.querySelectorAll('iframe')].filter(el => {
+        const key = `${el.src} ${el.name || ''} ${el.id || ''}`;
+        if (!src.test(key) && !el.dataset.googleQueryId) return false;
+        const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+        return r.width > 100 && r.height >= 50 && cs.visibility !== 'hidden'
+          && cs.display !== 'none' && cs.opacity !== '0';
+      });
+
+      const ratioOf = node => {
+        const r = node.getBoundingClientRect();
+        const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+        const h = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+        const total = r.width * r.height;
+        return total > 0 ? (w * h) / total : 0;
+      };
+
+      const unobstructed = node => {
+        const r = node.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const padX = Math.min(8, r.width * 0.2);
+        const padY = Math.min(8, r.height * 0.2);
+        const pts = [
+          [r.left + r.width / 2, r.top + r.height / 2],
+          [r.left + padX, r.top + padY],
+          [r.right - padX, r.top + padY],
+          [r.left + padX, r.bottom - padY],
+          [r.right - padX, r.bottom - padY],
+        ];
+        let visiblePts = 0, testedPts = 0;
+        for (const [px, py] of pts) {
+          if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue;
+          testedPts++;
+          const x = Math.min(innerWidth - 1, Math.max(0, px));
+          const y = Math.min(innerHeight - 1, Math.max(0, py));
+          const top = document.elementFromPoint(x, y);
+          if (!top || top === node || node.contains(top)) visiblePts++;
+        }
+        return testedPts > 0 && visiblePts / testedPts >= 0.6;
+      };
+
+      const nested = el => {
+        try {
+          const doc = el.contentDocument;
+          if (!doc) return null;
+          return [...doc.querySelectorAll('img,iframe,video,canvas')]
+            .some(n => { const r = n.getBoundingClientRect(); return r.width > 1 && r.height > 1; });
+        } catch { return null; }
+      };
+
+      const start = node => {
+        if (started || settled) return;
+        started = true;
+        const r = node.getBoundingClientRect();
+        window.scrollTo({ top: Math.max(0, r.top + scrollY - (innerHeight - r.height) / 2), behavior: 'smooth' });
+        let since = null;
+        poll = setInterval(() => {
+          if (settled) return;
+          if (!node.isConnected) return finish(null);
+          if (ratioOf(node) < 0.5 || !unobstructed(node)) { since = null; return; }
+          since ??= Date.now();
+          if (Date.now() - since < 1000) return;
+          const b = node.getBoundingClientRect();
+          const nestState = nested(node);
+          finish({
+            w: b.width,
+            h: b.height,
+            srcAttr: node.src || '',
+            rawSlotStatus: slotStatusFor(node),
+            nested: nestState,
+            crossOriginRestricted: nestState === null,
+            visibleMs: Date.now() - since,
+          });
+        }, 200);
+      };
+
+      const first = candidates()[0];
+      if (first) return start(first);
+
+      mo = new MutationObserver(() => {
+        const el = candidates()[0];
+        if (!el) return;
+        if (mo) { mo.disconnect(); mo = null; }
+        start(el);
+      });
+      mo.observe(root, { childList: true, subtree: true, attributes: true });
+      fallback = setTimeout(() => {
+        if (settled || started) return;
+        if (mo) { mo.disconnect(); mo = null; }
+        const el = candidates()[0];
+        if (el) start(el); else finish(null);
+      }, Math.floor(ms / 2));
+    }), AD_RE.source, timeout);
+
+    return { ad, budgetExhausted: !ad && outOfTime(), evalError: null };
+  } catch (e) {
+    return { ad: null, budgetExhausted: outOfTime(), evalError: classifyEvalError('measureAd', e) };
+  }
+}
+
+function recordCycleOutcome(verdict) {
+  stats[verdict]++;
+  stats.measuredCycles++;
+}
+
+function buildCycleReport({
+  n,
+  attempt,
+  proxy,
+  targetUrl,
+  urlIndex,
+  ip,
+  ipUniqueAtCheck,
+  geo,
+  dev,
+  ad = null,
+  visibleMs = 0,
+  lostTransitions = 0,
+  unseenSamples = 0,
+  unpinnedSamples = 0,
+  sampledRechecks = 0,
+  evidenceThin = false,
+  beacons = 0,
+  verdict,
+  budgetExhausted = false,
+  adBudgetExhausted = false,
+  networkIdleError = null,
+  evalErrors = [],
+  plannedDwellMs = 0,
+  actualDwellMs = 0,
+}) {
+  const hasEvalError = evalErrors.length > 0;
+  const rawStatus = ad?.rawSlotStatus ?? null;
+  const slotStatus = ad ? slotStatusLabel(rawStatus) : 'inconclusive_no_ad_observed';
+  const filled = ad ? (slotStatus === 'filled' ? true : slotStatus === 'unfilled' ? false : null) : null;
+  const spanMs = ad ? Math.round(visibleMs || ad.visibleMs || 0) : 0;
+
+  return {
+    cycle: n,
+    attempt,
+    transportMode: proxy ? 'proxy' : 'direct',
+    targetUrl,
+    urlIndex,
+    observedExitIp: ip,
+    ipUniqueAtCheck,
+    geo: geo.cc,
+    geoSource: geo.src,
+    verifiedExitGeo: geo.verifiedExitGeo,
+    device: dev.key,
+    ad: ad ? `${Math.round(ad.w)}x${Math.round(ad.h)}` : 'none',
+    adFrameSrc: ad?.srcAttr || null,
+    adState: adStateLabel({ ad, expiredDuringDwell: budgetExhausted, adBudgetExhausted, hasEvalError }),
+    filled,
+    slotStatus,
+    rawSlotStatus: rawStatus,
+    nested: ad?.nested ?? null,
+    crossOriginRestricted: ad?.crossOriginRestricted ?? null,
+    visibleMs: spanMs,
+    observedVisibleSpanMs: spanMs,
+    lostTransitions,
+    unseenSamples,
+    unpinnedSamples,
+    sampledRechecks,
+    evidenceThin,
+    beacons,
+    verdict,
+    budgetExhausted,
+    networkIdleFailed: Boolean(networkIdleError),
+    networkIdleError,
+    evalErrors,
+    evidenceScope: 'client_observation_only_not_provider_impression',
+    plannedDwellMs,
+    actualDwellMs,
+  };
+}
+
+function summaryStats(finalEvent, mode = 'loop') {
+  const checkedUrls = [...checkedUrlMap.values()];
+  const failedUrls = [...failedUrlMap.values()];
+  return {
+    mode,
+    attempts: stats.attempts,
+    startedCycles: stats.startedCycles,
+    measuredCycles: stats.measuredCycles,
+    configuredUrlCount: targetUrls.length,
+    urlRotation: ROTATE_URLS,
+    checkedUrlsCount: checkedUrls.length,
+    failedUrlsCount: failedUrls.length,
+    checkedUrls,
+    failedUrls,
+    matched_criteria: stats.matched_criteria,
+    probable: stats.probable,
+    unverified: stats.unverified,
+    noAd: stats.noAd,
+    budget_exhausted: stats.budget_exhausted,
+    proxyFail: stats.proxyFail,
+    siteFail: stats.siteFail,
+    other: stats.other,
+    distinctObservedExitIps: stats.observedExitIps.size,
+    ...(finalEvent === 'stats' ? { observedExitIps: [...stats.observedExitIps] } : {}),
+    evidenceScope: 'client_observation_only_not_provider_impression',
+    note: mode === 'single_url_once'
+      ? '--once runs a single cycle on TARGET_URL; verdicts are client-side QA observations, not provider-credited impressions'
+      : 'verdicts exclusive; attempts = total launch attempts; startedCycles = cycles entering attempt 1; measuredCycles = cycles reaching any verdict; checkedUrls/failedUrls summarize URLs reaching a verdict vs. encountering errors; evidenceThin = eval error with zero successful samples; health entries may omit ip/geo on failed checks; distinctObservedExitIps = observed egress IPs, not visitors or provider-credited impressions',
+  };
+}
+
+// ─── cycle ──────────────────────────────────────────────────────────────────
+async function cycle(n) {
+  if (outOfTime() || stopping) return;
+  let cycleStarted = false;
+  const { baseUrl, urlIndex } = pickCycleUrl();
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (outOfTime() || stopping) return;
+    if (!cycleStarted) {
+      cycleStarted = true;
+      stats.startedCycles++;
+    }
+    stats.attempts++;
+    const proxy = nextProxy();
+    const dev = nextDevice();
+    let b;
+    try {
+      let page;
+      ({ b, page } = await launch(proxy));
+      if (outOfTime() || stopping) return;
+
+      const cdp = await page.createCDPSession();
+      const vm = (b.version() || '').match(/(\d+)\.\d+\.\d+/);
+      const major = vm ? Number(vm[1]) : 130;
+
+      let beacons = 0;
+      page.on('request', r => { const u = r.url(); if (AD_RE.test(u) && BEACON_RE.test(u)) beacons++; });
+
+      // FIX: verify + geo first, then one identity application with the final locale.
+      if (outOfTime() || stopping) return;
+      const { ip, ipUniqueAtCheck } = await verifyProxy(page, proxy);
+      if (outOfTime() || stopping) return;
+
+      const geo = await resolveGeo(page, proxy, ip);
+      if (outOfTime() || stopping) return;
+
+      const hw = await applyDevice(page, cdp, dev, major, geo.locale);
+      await page.evaluateOnNewDocument(fingerprint, hash(proxy?.key ?? 'direct') + n, hw);
+      await applyGeo(page, cdp, geo);
+
+      if (proxy?.country && geo.verifiedExitGeo && geo.cc !== proxy.country) {
+        const msg = `geo mismatch ${proxy.label}: label ${proxy.country}, exit ${geo.cc}`;
+        if (STRICT_COUNTRY) throw new ProxyError(msg);
+        log('warn', 'geo mismatch', { proxy: proxy.label, label: proxy.country, actual: geo.cc });
+      }
+
+      if (outOfTime() || stopping) return;
+      await probeOrigin(page, proxy);
+      if (outOfTime() || stopping) return;
+
+      const url = Math.random() < CACHE_BUST_P
+        ? (u => (u.searchParams.set('_r', Math.random().toString(36).slice(2, 8)), u.href))(new URL(baseUrl))
+        : baseUrl;
+
+      const navBudget = capTimeout(NAV_TIMEOUT_MS);
+      if (navBudget <= 0) return;
+
+      try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: navBudget }); }
+      catch (e) {
+        if (outOfTime() || stopping) return;
+        const m = e.message || '';
+        if (proxy && PROXY_NAV_ERR.test(m)) throw new ProxyError(m);
+        throw new SiteError(m);
+      }
+      if (outOfTime() || stopping) return;
+
+      let networkIdleError = null;
+      if (remaining() > 2_000) {
+        const idleBudget = Math.min(8_000, remaining() - 500);
+        if (idleBudget > 0) {
+          try {
+            await page.waitForNetworkIdle({ idleTime: 1_500, timeout: idleBudget });
+          } catch (e) {
+            networkIdleError = classifyEvalError('waitForNetworkIdle', e);
+          }
+          if (outOfTime() || stopping) return;
+        }
+      }
+
+      await sleep(Math.min(remaining(), 900 + Math.random() * 1800));
+      if (outOfTime() || stopping) return;
+
+      const beaconsAtView = beacons;
+      const { ad, budgetExhausted: adBudgetExhausted, evalError: measureEvalError } = await measureAd(page, capTimeout(AD_WAIT_MS));
+      const evalErrors = [];
+      if (measureEvalError) evalErrors.push(measureEvalError);
+
+      if (adBudgetExhausted && !ad) {
+        recordCycleOutcome('budget_exhausted');
+        recordUrlOutcome(baseUrl, 'checked', 'budget_exhausted');
+        log('info', 'cycle', buildCycleReport({
+          n,
+          attempt,
+          proxy,
+          targetUrl: url,
+          urlIndex,
+          ip,
+          ipUniqueAtCheck,
+          geo,
+          dev,
+          ad: null,
+          beacons: Math.max(0, beacons - beaconsAtView),
+          verdict: 'budget_exhausted',
+          budgetExhausted: true,
+          adBudgetExhausted: true,
+          networkIdleError,
+          evalErrors,
+          plannedDwellMs: 0,
+          actualDwellMs: 0,
+        }));
+        return;
+      }
+
+      const rawMs = Math.random() < LONG_PAUSE_P
+        ? LONG_PAUSE_MS[0] + Math.random() * (LONG_PAUSE_MS[1] - LONG_PAUSE_MS[0])
+        : RELOAD_MIN_MS + Math.random() * (RELOAD_MAX_MS - RELOAD_MIN_MS);
+      const plannedDwellMs = Math.round(Math.min(rawMs, remaining()));
+      const dwellStartedAt = Date.now();
+      const end = dwellStartedAt + plannedDwellMs;
+
+      let lostTransitions = 0;
+      let unseenSamples = 0;
+      let unpinnedSamples = 0;
+      let sampledRechecks = 0;
+      let wasVisible = Boolean(ad);
+      let lastRecheckAt = 0;
+      let expiredDuringDwell = false;
+
+      while (Date.now() < end && !stopping && !outOfTime()) {
+        await sleep(Math.min(Math.max(0, end - Date.now()), 2500 + Math.random() * 3500));
+        if (outOfTime()) { expiredDuringDwell = true; break; }
+        if (stopping) break;
+
+        await page.mouse.move(60 + Math.random() * (dev.w - 120), 120 + Math.random() * (dev.h - 240), { steps: 8 }).catch(() => {});
+        if (outOfTime()) { expiredDuringDwell = true; break; }
+        if (stopping) break;
+
+        const now = Date.now();
+        if (ad && now - lastRecheckAt >= AD_RECHECK_MS) {
+          lastRecheckAt = now;
+          // FIX: re-centre the frame before sampling, so drift is recoverable.
+          const scrolled = await ensureAdInView(page, ad.srcAttr);
+          if (scrolled && RESCROLL_SETTLE_MS > 0) await sleep(RESCROLL_SETTLE_MS);
+          if (outOfTime()) { expiredDuringDwell = true; break; }
+          if (stopping) break;
+
+          const res = await checkAdVisible(page, ad.srcAttr);
+          if (outOfTime()) { expiredDuringDwell = true; break; }
+          if (stopping) break;
+          if (!res.ok) {
+            if (res.error) evalErrors.push(res.error);
+          } else {
+            sampledRechecks++;
+            if (!res.pinned) unpinnedSamples++;
+            const stillVisible = Boolean(res.visible);
+            if (!stillVisible) {
+              unseenSamples++;
+              if (wasVisible) lostTransitions++;
+            }
+            wasVisible = stillVisible;
+          }
+        }
+      }
+
+      if (stopping) return;
+      if (!expiredDuringDwell && outOfTime()) expiredDuringDwell = true;
+
+      const actualDwellMs = Math.max(0, Date.now() - dwellStartedAt);
+      const postBeacons = Math.max(0, beacons - beaconsAtView);
+      const hasPostBeacon = postBeacons > 0;
+      const hasEvalError = evalErrors.length > 0;
+      // FIX: an eval error only voids the evidence when nothing else succeeded.
+      const evidenceThin = hasEvalError && sampledRechecks === 0;
+      const isFilled = slotStatusLabel(ad?.rawSlotStatus) === 'filled';
+
+      const verdict = expiredDuringDwell ? 'budget_exhausted'
+        : evidenceThin ? 'unverified'
+        : !ad ? 'noAd'
+        : (isFilled && hasPostBeacon && lostTransitions === 0) ? 'matched_criteria'
+        : (hasPostBeacon || ad.nested === true || lostTransitions > 0) ? 'probable'
+        : 'unverified';
+
+      recordCycleOutcome(verdict);
+      recordUrlOutcome(baseUrl, 'checked', verdict);
+
+      log('info', 'cycle', buildCycleReport({
+        n,
+        attempt,
+        proxy,
+        targetUrl: url,
+        urlIndex,
+        ip,
+        ipUniqueAtCheck,
+        geo,
+        dev,
+        ad,
+        visibleMs: ad?.visibleMs ?? 0,
+        lostTransitions,
+        unseenSamples,
+        unpinnedSamples,
+        sampledRechecks,
+        evidenceThin,
+        beacons: postBeacons,
+        verdict,
+        budgetExhausted: expiredDuringDwell,
+        adBudgetExhausted,
+        networkIdleError,
+        evalErrors,
+        plannedDwellMs,
+        actualDwellMs,
+      }));
+      return;
+    } catch (e) {
+      // FIX: classify and count first, then decide whether to record and return.
+      const budgetDead = outOfTime();
+      if (e instanceof ProxyError) stats.proxyFail++;
+      else if (e instanceof SiteError) stats.siteFail++;
+      else stats.other++;
+      if (!budgetDead) recordUrlOutcome(baseUrl, 'failed', e.message);
+      log(budgetDead ? 'warn' : 'error', budgetDead ? 'fail_budget' : 'fail', {
+        cycle: n, attempt, targetUrl: baseUrl, urlIndex, err: e.message,
+      });
+      if (stopping || budgetDead) return;
+      if (e instanceof SiteError && attempt >= 2) return;
+    } finally {
+      await closeBrowserInstance(b);
+    }
+  }
+}
+
+// ─── shutdown ───────────────────────────────────────────────────────────────
+async function closeBrowsers() {
+  stopping = true;
+  const open = [...browsers];
+  browsers.clear();
+  await Promise.allSettled(open.map(x => x.close().catch(() => {})));
+  log('info', 'browsers_closed', { closed: open.length });
+  return open.length;
+}
+
+function exitProcess(code) {
+  process.exit(code);
+}
+
+function shutdown(code) {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownRequested = true;
+  shutdownPromise = (async () => {
+    try {
+      await closeBrowsers();
+    } catch (e) {
+      log('warn', 'shutdown_cleanup_error', { err: e.message });
+    }
+    exitProcess(code);
+  })();
+  return shutdownPromise;
+}
+
+process.on('exit', () => {
+  for (const b of browsers) { try { b.process()?.kill('SIGKILL'); } catch {} }
+});
+
+// ─── main ───────────────────────────────────────────────────────────────────
+(async () => {
+  if (!await loadProxies()) {
+    await shutdown(1);
+    return;
+  }
+  await loadUrls();
+
+  if (process.argv.includes('--once')) {
+    await cycle(1);
+    if (stopping || shutdownRequested) {
+      await shutdown(stats.measuredCycles ? 0 : 1);
+      return;
+    }
+    log('info', 'health', {
+      proxies: proxies.map(p => ({
+        key: p.label,
+        country: p.country,
+        ...(health.get(p.key) ?? { ok: null, checkedAt: null }),
+      })),
+    });
+    log('info', 'stats', summaryStats('stats', 'single_url_once'));
+    await shutdown(stats.measuredCycles ? 0 : 1);
+    return;
+  }
+
+  for (let n = 1; !stopping && !outOfTime(); n++) {
+    await cycle(n);
+    if (stopping || outOfTime()) break;
+    await sleep(Math.min(remaining(), 1500 + Math.random() * 2500));
+  }
+
+  log('info', 'done', summaryStats('done', 'loop'));
+  await shutdown(0);
+})().catch(async e => {
+  log('error', 'fatal', { err: e.message });
+  await shutdown(1);
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    void shutdown(0);
+  });
+}
