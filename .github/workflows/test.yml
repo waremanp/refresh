@@ -1,0 +1,80 @@
+name: Website Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: Page to load
+        required: true
+        default: https://your-site.com/article
+      budget_minutes:
+        description: Run budget in minutes
+        required: true
+        default: "40"
+      attempts:
+        description: Launch attempts per cycle
+        required: true
+        default: "4"
+      use_proxies:
+        description: Route through PROXY_LIST
+        type: boolean
+        default: true
+      rotate_urls:
+        description: Rotate URL_FILE / SITEMAP_URL instead of pinning target_url
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-test
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PROXY_LIST: ${{ secrets.PROXY_LIST }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+
+      - name: Write proxy list
+        if: env.PROXY_LIST != ''
+        run: printf '%s\n' "$PROXY_LIST" > proxies.txt
+
+      - name: Verify Chrome
+        run: google-chrome --version
+
+      - name: Run
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RUN_BUDGET_MS: ${{ fromJSON(inputs.budget_minutes) * 60000 }}
+          MAX_ATTEMPTS: ${{ inputs.attempts }}
+          PROXY_REQUIRED: ${{ inputs.use_proxies }}
+          ROTATE_URLS: ${{ inputs.rotate_urls }}
+          PUPPETEER_EXECUTABLE_PATH: /usr/bin/google-chrome
+          HEADLESS: "true"
+          LOG_FILE: ./run.jsonl
+        run: npm test
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-log-${{ github.run_id }}
+          path: run.jsonl
+          if-no-files-found: warn
+          retention-days: 14
