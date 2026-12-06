@@ -57,7 +57,7 @@ function parseAndValidateTargetUrl(raw) {
 }
 
 const { target: TARGET, origin: ORIGIN } = parseAndValidateTargetUrl(
-  process.env.TARGET_URL ?? 'https://your-site.com/article'
+  process.env.TARGET_URL ?? 'https://svideos.pages.dev/'
 );
 const URL_FILE = process.env.URL_FILE ?? '';
 const SITEMAP_URL = process.env.SITEMAP_URL ?? '';
@@ -101,20 +101,20 @@ const GEO = {
   US: [['America/New_York','en-US',40.7128,-74.0060],['America/Chicago','en-US',41.8781,-87.6298],
        ['America/Denver','en-US',39.7392,-104.9903],['America/Los_Angeles','en-US',34.0522,-118.2437],
        ['America/Phoenix','en-US',33.4484,-112.0740],['America/Detroit','en-US',42.3314,-83.0458]],
-  CA: [['America/Toronto','en-CA',43.6532,-79.3832],['America/Vancouver','en-CA',49.2827,-123.1207]],
-  GB: [['Europe/London','en-GB',51.5072,-0.1276],['Europe/Manchester','en-GB',53.4808,-2.2426]],
-  IE: [['Europe/Dublin','en-IE',53.3498,-6.2603]],
-  DE: [['Europe/Berlin','de-DE',52.5200,13.4050],['Europe/Munich','de-DE',48.1351,11.5820]],
-  FR: [['Europe/Paris','fr-FR',48.8566,2.3522]],
-  NL: [['Europe/Amsterdam','nl-NL',52.3676,4.9041]],
-  ES: [['Europe/Madrid','es-ES',40.4168,-3.7038]],
-  IT: [['Europe/Rome','it-IT',41.9028,12.4964]],
-  PL: [['Europe/Warsaw','pl-PL',52.2297,21.0122]],
-  SE: [['Europe/Stockholm','sv-SE',59.3293,18.0686]],
-  AU: [['Australia/Sydney','en-AU',-33.8688,151.2093],['Australia/Perth','en-AU',-31.9523,115.8613]],
-  IN: [['Asia/Kolkata','en-IN',19.0760,72.8777]],
-  BR: [['America/Sao_Paulo','pt-BR',-23.5505,-46.6333]],
-  JP: [['Asia/Tokyo','ja-JP',35.6762,139.6503]],
+  CA: 'America/Toronto','en-CA',43.6532,-79.3832],['America/Vancouver','en-CA',49.2827,-123.1207,
+  GB: 'Europe/London','en-GB',51.5072,-0.1276],['Europe/Manchester','en-GB',53.4808,-2.2426,
+  IE: 'Europe/Dublin','en-IE',53.3498,-6.2603,
+  DE: 'Europe/Berlin','de-DE',52.5200,13.4050],['Europe/Munich','de-DE',48.1351,11.5820,
+  FR: 'Europe/Paris','fr-FR',48.8566,2.3522,
+  NL: 'Europe/Amsterdam','nl-NL',52.3676,4.9041,
+  ES: 'Europe/Madrid','es-ES',40.4168,-3.7038,
+  IT: 'Europe/Rome','it-IT',41.9028,12.4964,
+  PL: 'Europe/Warsaw','pl-PL',52.2297,21.0122,
+  SE: 'Europe/Stockholm','sv-SE',59.3293,18.0686,
+  AU: 'Australia/Sydney','en-AU',-33.8688,151.2093],['Australia/Perth','en-AU',-31.9523,115.8613,
+  IN: 'Asia/Kolkata','en-IN',19.0760,72.8777,
+  BR: 'America/Sao_Paulo','pt-BR',-23.5505,-46.6333,
+  JP: 'Asia/Tokyo','ja-JP',35.6762,139.6503,
 };
 const DEFAULT_GEO = ['America/New_York','en-US',40.7128,-74.0060];
 const LOCALE_BY_CC = Object.fromEntries(Object.entries(GEO).map(([cc, a]) => [cc, a[0][1]]));
